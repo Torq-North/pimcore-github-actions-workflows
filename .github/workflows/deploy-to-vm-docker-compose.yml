@@ -225,6 +225,11 @@ on:
         type: string
         default: "/"
         description: "Sub-path (relative to http://localhost, using the format /my-healthcheck) to use when checking the health of the new deployment during blue/green deployment (e.g. /health or /status) - if empty, the root path will be used"
+      HEALTHCHECK_PORT:
+        required: false
+        type: string
+        default: "80"
+        description: "Port (relative to http://localhost) to use when checking the health of the new deployment during blue/green deployment - set this to match the port PHP_SERVICE's web server actually listens on, e.g. 8080 for a non-root nginx"
 
     secrets:
       CALLER_GITHUB_TOKEN:
@@ -521,7 +526,7 @@ jobs:
                     -T 3 -t 100 \
                     --retry-connrefused \
                     -O /dev/null \
-                    "localhost${{ inputs.HEALTHCHECK_ENDPOINT }}"
+                    "localhost:${{ inputs.HEALTHCHECK_PORT }}${{ inputs.HEALTHCHECK_ENDPOINT }}"
           DEPLOY_STATUS=$?
           set -e
 
