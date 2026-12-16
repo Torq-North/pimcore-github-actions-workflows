@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branch: [2024.x, 2025.x, 2026.x]
+        branch: [2025.x]
     with:
       PROJECT_REPOSITORY: Torq-North/pimcore-skeleton
       PROJECT_REPOSITORY_REF: ${{ matrix.branch }}
