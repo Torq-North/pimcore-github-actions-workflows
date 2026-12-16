@@ -9,7 +9,6 @@
 #     uses: Torq-North/pimcore-github-actions-workflows/.github/workflows/deploy-to-vm-docker-compose.yml@v7
 #     permissions:
 #       contents: read
-#       actions: read
 #       packages: write
 #     with:
 #       # required inputs
@@ -28,6 +27,10 @@
 #          }
 #       # other required secrets
 #
+# When AGENT_SERVER is true, the project's environment-specific Docker Compose file must define the agent-server service
+# (AGENT_SERVER_SERVICE) with an image of {CONTAINER_REGISTRY}/{AGENT_SERVER_IMAGE} tagged with the
+# pimcore/pimcore-agent-bundle version from composer.json, latest, or the run ID.
+#
 
 name: VM Deployment via Docker Compose
 
@@ -42,6 +45,11 @@ on:
         required: true
         type: string
         description: Self-hosted runner for this workflow (see https://github.com/Torq-North/pimcore-github-actions-workflows#self-hosted-runners)
+      BUILD_RUNNER:
+        required: false
+        type: string
+        default: ubuntu-24.04
+        description: Runner used to build and push the Docker images and send failure notifications (defaults to a GitHub-hosted runner)
       SKIP_LINTING:
         required: false
         type: boolean
@@ -181,6 +189,21 @@ on:
         type: string
         default: "supervisord"
         description: "The name of the supervisord service in Docker Compose to run"
+      AGENT_SERVER:
+        required: false
+        type: boolean
+        default: false
+        description: "Whether the project uses pimcore/pimcore-agent-bundle and its agent-server image should be built, pushed, and deployed. The exact version to build is read from the project's composer.json, and the image is tagged with it (as well as latest and the run ID). If {PIMCORE_ROOT}/.docker/agent-server/Dockerfile.patch exists, it replaces the bundle's agent-server Dockerfile. Requires the Pimcore Enterprise Token (the PIMCORE_ENTERPRISE_TOKEN secret, or pimcore-enterprise-token in BUILD_TIME_SECRETS)."
+      AGENT_SERVER_IMAGE:
+        required: false
+        type: string
+        default: "agent-server"
+        description: "Name of the agent-server image"
+      AGENT_SERVER_SERVICE:
+        required: false
+        type: string
+        default: "agent-server"
+        description: "The name of the agent-server service in Docker Compose to run. It is deployed outside of blue/green, so it does not need to be listed in NON_PIMCORE_SERVICES."
       NON_PIMCORE_SERVICES:
         type: string
         required: false
@@ -220,6 +243,11 @@ on:
         type: string
         default: ""
         description: "A comma or newline-separated list of repositories to checkout with the GitHub App token - if empty, only the main project repository will be checked out"
+      DEPENDENCY_TRACK_CLIENT:
+        required: false
+        type: string
+        default: ""
+        description: "Client name in Dependency-Track (e.g. Acme). When set along with DEPENDENCY_TRACK_API_KEY, each deployed application is synced to Dependency-Track"
       HEALTHCHECK_ENDPOINT:
         required: false
         type: string
@@ -244,6 +272,9 @@ on:
       RUN_TIME_SECRETS:
         required: false
         description: A JSON object of secret environment variables required at run-time (see above for example format)
+      PIMCORE_ENTERPRISE_TOKEN:
+        required: false
+        description: (Optional) The value of your project's Pimcore Enterprise Token, used to download pimcore/pimcore-agent-bundle when AGENT_SERVER is true. If not supplied, pimcore-enterprise-token from BUILD_TIME_SECRETS is used
       RECAPTCHA_CLIENT_KEY:
         required: false
         description: A client key used when building NPM frontends that require ReCAPTCHA
@@ -256,16 +287,21 @@ on:
       GITHUB_APP_PRIVATE_KEY:
         required: false
         description: The private key of the GitHub App used to generate a token for checking out the project repository and submodules
+      DEPENDENCY_TRACK_API_KEY:
+        required: false
+        description: API key of a Dependency-Track team with VIEW_PORTFOLIO, PORTFOLIO_MANAGEMENT, BOM_UPLOAD and PROJECT_CREATION_UPLOAD
 
 jobs:
   build-and-push-images:
     name: Build and push Pimcore Docker images
-    runs-on: "ubuntu-24.04"
+    runs-on: ${{ inputs.BUILD_RUNNER }}
     environment: ${{ inputs.ENVIRONMENT }}
+    outputs:
+      images: ${{ steps.images.outputs.images }}
 
     steps:
       - name: Create token from GitHub App
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         if: ${{ inputs.GITHUB_APP_CHECKOUT }}
         id: create_token
         with:
@@ -280,19 +316,11 @@ jobs:
           fetch-depth: 0
           token: ${{ inputs.GITHUB_APP_CHECKOUT && steps.create_token.outputs.token || secrets.CALLER_GITHUB_TOKEN }}
 
-      - name: Get workflow version
-        id: workflow-version
-        uses: canonical/get-workflow-version-action@ba22d0abdc1eda539aa3ac81af1cfee160b10714 # v1.0.4
-        with:
-          repository-name: Torq-North/pimcore-github-actions-workflows
-          file-name: deploy-to-vm-docker-compose.yml
-          github-token: ${{ secrets.CALLER_GITHUB_TOKEN }}
-
       - name: Checkout workflow repository to use composite actions
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Torq-North/pimcore-github-actions-workflows
-          ref: ${{ steps.workflow-version.outputs.sha }}
+          ref: ${{ job.workflow_sha }}
           path: reusable-workflow
           fetch-depth: 1
 
@@ -331,8 +359,8 @@ jobs:
           PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
           BUILD_TIME_ARGS: ${{ inputs.BUILD_TIME_ARGS }}
           BUILD_TIME_SECRETS: ${{ secrets.BUILD_TIME_SECRETS }}
-          CACHE_FROM: ${{ inputs.USE_GHA_CACHE && 'type=gha' || '' }}
-          CACHE_TO: ${{ inputs.USE_GHA_CACHE && 'type=gha,mode=min' || '' }}
+          CACHE_FROM: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0}', inputs.INIT_IMAGE || 'init') || '' }}
+          CACHE_TO: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0},mode=min', inputs.INIT_IMAGE || 'init') || '' }}
           TAGS: |
             ${{ inputs.CONTAINER_REGISTRY }}/${{ inputs.INIT_IMAGE || 'init' }}:${{ inputs.IMAGES_TAG }},
             ${{ inputs.CONTAINER_REGISTRY }}/${{ inputs.INIT_IMAGE || 'init' }}:${{ github.run_id }}
@@ -351,8 +379,8 @@ jobs:
           NPM_SPA: ${{ inputs.NPM_SPA }}
           SPA_TWIG: ${{ inputs.SPA_TWIG }}
           NPM_RUN_CMD: ${{ inputs.NPM_RUN_CMD }}
-          CACHE_FROM: ${{ inputs.USE_GHA_CACHE && 'type=gha' || '' }}
-          CACHE_TO: ${{ inputs.USE_GHA_CACHE && 'type=gha,mode=min' || '' }}
+          CACHE_FROM: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0}', inputs.PHP_IMAGE) || '' }}
+          CACHE_TO: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0},mode=max', inputs.PHP_IMAGE) || '' }}
           TAGS: |
             ${{ inputs.CONTAINER_REGISTRY }}/${{ inputs.PHP_IMAGE }}:${{ inputs.IMAGES_TAG  }},
             ${{ inputs.CONTAINER_REGISTRY }}/${{ inputs.PHP_IMAGE }}:${{ github.run_id }}
@@ -365,11 +393,36 @@ jobs:
           PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
           BUILD_TIME_ARGS: ${{ inputs.BUILD_TIME_ARGS }}
           BUILD_TIME_SECRETS: ${{ secrets.BUILD_TIME_SECRETS }}
-          CACHE_FROM: ${{ inputs.USE_GHA_CACHE && 'type=gha' || '' }}
-          CACHE_TO: ${{ inputs.USE_GHA_CACHE && 'type=gha,mode=min' || '' }}
+          CACHE_FROM: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0}', inputs.SUPERVISORD_IMAGE) || '' }}
+          CACHE_TO: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0},mode=min', inputs.SUPERVISORD_IMAGE) || '' }}
           TAGS: |
             ${{ inputs.CONTAINER_REGISTRY }}/${{ inputs.SUPERVISORD_IMAGE }}:${{ inputs.IMAGES_TAG }},
             ${{ inputs.CONTAINER_REGISTRY }}/${{ inputs.SUPERVISORD_IMAGE }}:${{ github.run_id }}
+
+      - name: Build and push agent-server image
+        if: ${{ inputs.AGENT_SERVER }}
+        uses: ./reusable-workflow/.github/actions/build-and-push-agent-server-image
+        with:
+          PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
+          PIMCORE_ENTERPRISE_TOKEN: ${{ secrets.PIMCORE_ENTERPRISE_TOKEN || fromJSON(secrets.BUILD_TIME_SECRETS || '{}')['pimcore-enterprise-token'] }}
+          CONTAINER_REGISTRY: ${{ inputs.CONTAINER_REGISTRY }}
+          IMAGE: ${{ inputs.AGENT_SERVER_IMAGE }}
+          CACHE_FROM: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0}', inputs.AGENT_SERVER_IMAGE) || '' }}
+          CACHE_TO: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0},mode=min', inputs.AGENT_SERVER_IMAGE) || '' }}
+
+      - name: List the images built
+        id: images
+        env:
+          REGISTRY: ${{ inputs.CONTAINER_REGISTRY }}
+          INIT: ${{ inputs.INIT && (inputs.INIT_IMAGE || 'init') || '' }}
+          PHP: ${{ inputs.PHP_IMAGE }}
+          SUPERVISORD: ${{ inputs.SUPERVISORD_IMAGE }}
+          AGENT_SERVER: ${{ inputs.AGENT_SERVER && inputs.AGENT_SERVER_IMAGE || '' }}
+        run: |
+          echo "images=$(jq -nc '[
+            {name: "init", image: env.INIT}, {name: "php", image: env.PHP},
+            {name: "supervisord", image: env.SUPERVISORD}, {name: "agent-server", image: env.AGENT_SERVER}
+          ] | map(select(.image != "") | {name, ref: "\(env.REGISTRY)/\(.image):\(env.GITHUB_RUN_ID)"})')" >> "$GITHUB_OUTPUT"
 
   deploy-containers:
     name: Deploy containers via Docker Compose
@@ -394,7 +447,7 @@ jobs:
           version: "1.7"
 
       - name: Log in to Container Registry ${{ inputs.CONTAINER_REGISTRY }}
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ inputs.CONTAINER_REGISTRY }}
           username: ${{ inputs.CONTAINER_REGISTRY_USERNAME }}
@@ -417,7 +470,7 @@ jobs:
 
       - name: Extract external volume names
         id: extract-volumes
-        uses: mikefarah/yq@1b9b4ac5187171d2e5e3129be0cfa827c7f9d53d # v4.53.3
+        uses: mikefarah/yq@f2944b823f84906a127dbd29e4c2a3e60c4e550e # v4.54.3
         with:
           cmd: >
             yq e -o=json '.volumes // {} | to_entries |
@@ -426,7 +479,7 @@ jobs:
 
       - name: Extract external network names
         id: extract-networks
-        uses: mikefarah/yq@1b9b4ac5187171d2e5e3129be0cfa827c7f9d53d # v4.53.3
+        uses: mikefarah/yq@f2944b823f84906a127dbd29e4c2a3e60c4e550e # v4.54.3
         with:
           cmd: >
             yq e -o=json '.networks // {} | to_entries |
@@ -492,6 +545,19 @@ jobs:
               -f docker-compose.yaml -f ${{ inputs.DOCKER_COMPOSE_FILE }} \
               --env-file ${{ inputs.ENV_FILE }} \
               run --rm ${{ inputs.INIT_SERVICE }}
+
+      - name: Deploy agent-server container
+        if: ${{ inputs.AGENT_SERVER }}
+        run: |
+          set -e
+          docker compose \
+            -f docker-compose.yaml -f ${{ inputs.DOCKER_COMPOSE_FILE }} \
+            --env-file ${{ inputs.ENV_FILE }} \
+            pull ${{ inputs.AGENT_SERVER_SERVICE }}
+          docker compose \
+            -f docker-compose.yaml -f ${{ inputs.DOCKER_COMPOSE_FILE }} \
+            --env-file ${{ inputs.ENV_FILE }} \
+            up -d ${{ inputs.AGENT_SERVER_SERVICE }}
 
       - name: Perform blue/green deployment of PHP and supervisord containers
         id: blue-green-deployment
@@ -585,9 +651,32 @@ jobs:
           ${{ inputs.POST_DEPLOYMENT_COMMANDS }}
           EOF
 
+  dependency-track:
+    name: Sync deployed applications to Dependency-Track
+    needs: [build-and-push-images, deploy-containers]
+    if: inputs.DEPENDENCY_TRACK_CLIENT != ''
+    uses: ./.github/workflows/workflow-dependency-track.yml
+    permissions:
+      contents: read
+      packages: read
+    with:
+      CLIENT: ${{ inputs.DEPENDENCY_TRACK_CLIENT }}
+      ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
+      PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
+      IMAGES: ${{ needs.build-and-push-images.outputs.images }}
+      REGISTRY: ${{ inputs.CONTAINER_REGISTRY }}
+      REGISTRY_USERNAME: ${{ inputs.CONTAINER_REGISTRY_USERNAME }}
+      SUBMODULES: ${{ inputs.SUBMODULES }}
+      GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
+    secrets:
+      DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
+      REGISTRY_PASSWORD: ${{ secrets.CONTAINER_REGISTRY_PASSWORD || secrets.CALLER_GITHUB_TOKEN }}
+      GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+      GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+
   workflow-failure-notification:
     name: Send workflow failure notification to Slack channel
-    runs-on: "ubuntu-24.04"
+    runs-on: ${{ inputs.BUILD_RUNNER }}
     environment: ${{ inputs.ENVIRONMENT }}
     if: failure()
     needs:
@@ -606,7 +695,7 @@ jobs:
           fi
 
       - name: Send job status to Slack
-        uses: slackapi/slack-github-action@dcb1066f776dd043e64d0e8ba94ca15cc7e1875d # v4.0.0
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         if: steps.check-webhook-url.outputs.slackWebhookDefined == 'true'
         with:
           webhook: ${{ secrets.SLACK_WORKFLOW_STATUS_WEBHOOK_URL }}
